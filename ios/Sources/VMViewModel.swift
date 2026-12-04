@@ -265,11 +265,11 @@ final class VMViewModel: ObservableObject {
     }
 
     func importWindowsImage(at url: URL) {
-        var error: NSError?
-        if WinIOSBridge.shared.importWindowsImage(at: url, error: &error) {
+        do {
+            try WinIOSBridge.shared.importWindowsImage(at: url)
             imageImportError = nil
-        } else {
-            imageImportError = error?.localizedDescription ?? "The disk image could not be imported."
+        } catch {
+            imageImportError = error.localizedDescription
         }
         syncFromBridge()
     }
