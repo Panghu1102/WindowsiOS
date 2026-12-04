@@ -71,6 +71,11 @@ final class VMViewModel: ObservableObject {
     @Published var fbHeight: UInt32 = 0
     @Published var presentedFrames: UInt64 = 0
     @Published var availableMemoryMB: UInt64 = 0
+    @Published var maximumGuestMemoryMB: UInt64 = 0
+    @Published var guestMemoryMB: UInt64 = 2048
+    @Published var windowsDiskImageName: String = "windows11.img"
+    @Published var imageImportError: String? = nil
+    @Published var deviceSummary: String = DeviceConfiguration.current.summary
 
     @Published var usbKeyboardReady: Bool = false
     @Published var usbTabletReady: Bool = false
@@ -133,24 +138,18 @@ final class VMViewModel: ObservableObject {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
-    func isLaptopLayoutActive(for size: CGSize) -> Bool {
+    func isLaptopLayoutActive() -> Bool {
         switch postureMode {
         case .laptop:
             return true
         case .fullScreen:
             return false
         case .auto:
-            // Hardware hinge folded into laptop posture (partiallyOpen == 2, or live hinge angle 30°..166°)
             if hingeStatusRaw == 2 {
                 return true
             }
             if let deg = hingeAngleDegrees {
                 return deg >= 30.0 && deg <= 166.0
-            }
-            // Fallback when UIHinge hasn't reported yet: portrait inner screen defaults to Laptop
-            let isUnfoldedInner = max(size.width, size.height) > 780 && min(size.width, size.height) > 580
-            if hingeStatusRaw == 0 && isUnfoldedInner && size.height > size.width {
-                return true
             }
             return false
         }
@@ -233,6 +232,9 @@ final class VMViewModel: ObservableObject {
         fbHeight = b.framebufferHeight
         presentedFrames = b.presentedFrames
         availableMemoryMB = b.availableMemoryMB
+        maximumGuestMemoryMB = b.maximumGuestMemoryMB
+        guestMemoryMB = b.guestMemoryMB
+        windowsDiskImageName = b.windowsDiskImageName
         usbKeyboardReady = b.usbKeyboardReady
         usbTabletReady = b.usbTabletReady
         usbEventsDelivered = b.usbEventsDelivered
@@ -255,6 +257,25 @@ final class VMViewModel: ObservableObject {
         didAutoLaunchAttempt = true
         WinIOSBridge.shared.prepareAndStart(with: nil)
         syncFromBridge()
+    }
+
+    func setGuestMemoryMB(_ memoryMB: UInt64) {
+        WinIOSBridge.shared.setGuestMemoryMB(memoryMB)
+        syncFromBridge()
+    }
+
+    func importWindowsImage(at url: URL) {
+        var error: NSError?
+        if WinIOSBridge.shared.importWindowsImage(at: url, error: &error) {
+            imageImportError = nil
+        } else {
+            imageImportError = error?.localizedDescription ?? "The disk image could not be imported."
+        }
+        syncFromBridge()
+    }
+
+    func reportImageImportError(_ error: Error) {
+        imageImportError = error.localizedDescription
     }
 
     func requestStikDebugJIT() {

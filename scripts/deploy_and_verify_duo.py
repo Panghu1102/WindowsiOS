@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/python3
+#!/usr/bin/env python3
 """
 End-to-end post-OOBE verification, sparse packing, iPhone Duo staging/transfer,
 TXM JIT + 4096 MiB RAM launch, and live Windows 11 Pro 24H2 ARM64 Desktop capture
