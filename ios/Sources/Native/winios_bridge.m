@@ -11,12 +11,14 @@
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
 
 @interface WinIOSBridge () {
     BOOL _vmRunning;
     BOOL _unpacking;
+    BOOL _didMemoryWarningStop;
     double _unpackProgress;
     NSString *_vmStatus;
     dispatch_queue_t _diagQueue;
@@ -40,6 +42,7 @@ static WinIOSBridge *s_shared_bridge = nil;
 - (void)updateUnpackProgress:(double)frac;
 - (void)startDiagTimer;
 - (void)stopDiagTimer;
+- (void)setSelectedDiskImageName:(NSString *)name;
 @end
 
 static void vm_exit_trampoline(int reason) {
@@ -92,7 +95,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationWillTerminateNotification object:nil];
+        [nc addObserver:self selector:@selector(onMemoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
         [nc addObserver:self selector:@selector(onAudioInterruption:) name:AVAudioSessionInterruptionNotification object:nil];
+        _configuredRamMB = 2048;
+        winios_jit_set_guest_ram_limit_mb(_configuredRamMB);
     }
     return self;
 }
@@ -139,6 +145,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             hv_winvm_flush_disks();
         });
     }
+}
+
+- (void)onMemoryWarning:(NSNotification *)note {
+    (void)note;
+    if (!_vmRunning) return;
+    _didMemoryWarningStop = YES;
+    _vmStatus = @"Memory warning: guest halted; close the app if pressure persists.";
+    hv_winvm_flush_disks();
+    hv_winvm_stop();
+    [self notifyChanged];
 }
 
 - (void)notifyChanged {
@@ -231,6 +247,29 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return (uint64_t)(winios_available_memory_bytes() >> 20);
 }
 
+- (uint64_t)maximumGuestMemoryMB {
+    return winios_maximum_guest_ram_mb();
+}
+
+- (uint64_t)guestMemoryMB {
+    return _configuredRamMB;
+}
+
+- (void)setGuestMemoryMB:(uint64_t)memoryMB {
+    if (_vmRunning || _unpacking || memoryMB < 2048) return;
+    uint64_t maximum = self.maximumGuestMemoryMB;
+    if (maximum < 2048) return;
+    if (memoryMB > maximum) memoryMB = maximum;
+    _configuredRamMB = memoryMB & ~511ull;
+    winios_jit_set_guest_ram_limit_mb(_configuredRamMB);
+    [self notifyChanged];
+}
+
+- (NSString *)windowsDiskImageName {
+    NSString *name = [[NSUserDefaults standardUserDefaults] stringForKey:@"winios.diskImageName"];
+    return name.length ? name : @"windows11.img";
+}
+
 - (BOOL)usbKeyboardReady {
     if (!_vmRunning) return NO;
     int kr = 0;
@@ -271,15 +310,55 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (BOOL)hasRawDiskImageAt:(NSString *)dir {
-    NSString *raw = [dir stringByAppendingPathComponent:@"windows11.img"];
+    if ([self.windowsDiskImageName.pathExtension.lowercaseString isEqualToString:@"hvsparse"]) return NO;
+    NSString *raw = [dir stringByAppendingPathComponent:self.windowsDiskImageName];
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:raw error:nil];
     return attrs && [attrs fileSize] >= (64ull << 20);
 }
 
 - (BOOL)needsSparseUnpack {
-    NSString *dir = [self machineDirectory];
-    NSString *sparse = [dir stringByAppendingPathComponent:@"windows11.hvsparse"];
-    return [[NSFileManager defaultManager] fileExistsAtPath:sparse];
+    if (![self.windowsDiskImageName.pathExtension.lowercaseString isEqualToString:@"hvsparse"]) return NO;
+    NSString *path = [[self machineDirectory] stringByAppendingPathComponent:self.windowsDiskImageName];
+    return [[NSFileManager defaultManager] fileExistsAtPath:path];
+}
+
+- (void)setSelectedDiskImageName:(NSString *)name {
+    [[NSUserDefaults standardUserDefaults] setObject:name forKey:@"winios.diskImageName"];
+}
+
+- (BOOL)importWindowsImageAtURL:(NSURL *)url error:(NSError **)error {
+    NSString *extension = url.pathExtension.lowercaseString;
+    if (![@[@"img", @"raw", @"hvsparse"] containsObject:extension]) {
+        if (error) *error = [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"Choose a raw .img/.raw image or a WindowsiOS .hvsparse transfer file."}];
+        return NO;
+    }
+
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    @try {
+        NSString *dir = [self machineDirectory];
+        NSString *baseName = [url.lastPathComponent stringByDeletingPathExtension];
+        NSString *name = [NSString stringWithFormat:@"%@-%@.%@", baseName,
+                          [NSUUID UUID].UUIDString.lowercaseString, extension];
+        NSURL *destination = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:name]];
+        NSError *copyError = nil;
+        if (![[NSFileManager defaultManager] copyItemAtURL:url toURL:destination error:&copyError]) {
+            if (error) *error = copyError;
+            return NO;
+        }
+        NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:destination.path error:&copyError];
+        if (!attributes || [attributes fileSize] < (64ull << 20)) {
+            [[NSFileManager defaultManager] removeItemAtURL:destination error:nil];
+            if (error) *error = copyError ?: [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:2
+                userInfo:@{NSLocalizedDescriptionKey: @"The selected image is smaller than the minimum supported 64 MiB disk."}];
+            return NO;
+        }
+        [self setSelectedDiskImageName:name];
+        [self notifyChanged];
+        return YES;
+    } @finally {
+        if (scoped) [url stopAccessingSecurityScopedResource];
+    }
 }
 
 - (BOOL)hasProvisionedMachine {
@@ -310,10 +389,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     if (layer) _pendingLayer = layer;
     if (_vmRunning || _unpacking) return;
 
+    if (!winios_host_supports_lse() || !winios_host_supports_lse2()) {
+        _vmStatus = @"Unsupported CPU: the ARM64 translator requires host LSE and LSE2 atomics.";
+        [self notifyChanged];
+        return;
+    }
+
     if (!self.isJITLive) {
         [self tryAcquireJIT:YES];
         if (!self.isJITLive) {
-            _vmStatus = @"Waiting for TXM JIT (attach StikDebug or launch_on_duo.sh)";
+            _vmStatus = @"Waiting for debugger-assisted JIT activation.";
             dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
             [self notifyChanged];
             return;
@@ -321,7 +406,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     }
 
     if (![self hasProvisionedMachine]) {
-        _vmStatus = @"Place code.fd, vars.fd, and windows11.hvsparse in Documents/Machines/Win11";
+        _vmStatus = @"Import a raw ARM64 Windows disk and place code.fd/vars.fd in Documents/Machines/Win11";
         dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
         [self notifyChanged];
         return;
@@ -335,26 +420,32 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
         [self notifyChanged];
 
-        NSString *src = [dir stringByAppendingPathComponent:@"windows11.hvsparse"];
-        NSString *dst = [dir stringByAppendingPathComponent:@"windows11.img"];
-        NSString *tmpDst = [dir stringByAppendingPathComponent:@"windows11.img.unpacking"];
+        NSString *src = [dir stringByAppendingPathComponent:self.windowsDiskImageName];
+        NSString *imageBase = [self.windowsDiskImageName stringByDeletingPathExtension];
+        NSString *unpackedName = [imageBase stringByAppendingPathExtension:@"img"];
+        NSString *dst = [dir stringByAppendingPathComponent:unpackedName];
+        NSString *tmpDst = [dir stringByAppendingPathComponent:[unpackedName stringByAppendingString:@".unpacking"]];
 
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            unlink(tmpDst.fileSystemRepresentation);
-            unlink(dst.fileSystemRepresentation);
             UnpackCtx ctx = {.bridge = self, .lastUpdate = 0};
             int rc = hv_sparse_unpack(src.fileSystemRepresentation, tmpDst.fileSystemRepresentation, unpack_progress_cb, &ctx);
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_unpacking = NO;
                 if (rc == 0) {
-                    unlink(dst.fileSystemRepresentation);
-                    rename(tmpDst.fileSystemRepresentation, dst.fileSystemRepresentation);
+                    if (rename(tmpDst.fileSystemRepresentation, dst.fileSystemRepresentation) != 0) {
+                        unlink(tmpDst.fileSystemRepresentation);
+                        self->_vmStatus = @"Error: could not finalize unpacked Windows image";
+                        dispatch_async(self->_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
+                        [self notifyChanged];
+                        return;
+                    }
                     unlink(src.fileSystemRepresentation);
+                    [self setSelectedDiskImageName:unpackedName];
                     self->_unpackProgress = 1.0;
                     [self startConfiguredVMInDirectory:dir];
                 } else {
                     unlink(tmpDst.fileSystemRepresentation);
-                    self->_vmStatus = @"Error: failed to unpack windows11.hvsparse";
+                    self->_vmStatus = [NSString stringWithFormat:@"Error: failed to unpack %@", self.windowsDiskImageName];
                     dispatch_async(self->_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
                     [self notifyChanged];
                 }
@@ -368,6 +459,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (void)startConfiguredVMInDirectory:(NSString *)dir {
     if (_vmRunning) return;
+    if (self.maximumGuestMemoryMB < _configuredRamMB) {
+        _vmStatus = [NSString stringWithFormat:
+            @"Insufficient safe memory headroom for %llu MiB guest RAM; close other apps or reduce the guest setting.",
+            (unsigned long long)_configuredRamMB];
+        [self notifyChanged];
+        return;
+    }
     [self configureAudioSessionAndMicPermission];
 
     WinIosDualMapping jit = winios_jit_mapping();
@@ -382,15 +480,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
     uint64_t preallocBytes = 0;
     void *preallocRam = winios_jit_guest_ram(&preallocBytes);
-    uint64_t ramMB = 3072;
+    uint64_t ramMB = _configuredRamMB;
     if (preallocRam && preallocBytes >= (1024ull << 20)) {
-        ramMB = preallocBytes >> 20;
-    } else {
-        uint64_t availMB = [self availableMemoryMB];
-        if (availMB >= 5000) ramMB = 4096;
-        else if (availMB >= 4200) ramMB = 3584;
-        else if (availMB < 3400 && availMB > 1800) ramMB = (availMB - 768) & ~127ull;
-        else if (availMB <= 1800) ramMB = 2048;
+        if ((preallocBytes >> 20) < ramMB) ramMB = preallocBytes >> 20;
     }
 
     NSString *sharedDir = [[self documentsPath] stringByAppendingPathComponent:@"Shared"];
@@ -402,7 +494,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
     NSString *codePath = [dir stringByAppendingPathComponent:@"code.fd"];
     NSString *varsPath = [dir stringByAppendingPathComponent:@"vars.fd"];
-    NSString *diskPath = [dir stringByAppendingPathComponent:@"windows11.img"];
+    NSString *diskPath = [dir stringByAppendingPathComponent:self.windowsDiskImageName];
 
     _configuredRamMB = ramMB;
     _configuredCPUs = 4;
@@ -534,6 +626,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     double hingeDeg = _hingeAngleDegrees;
     os_unfair_lock_unlock(&_metricsLock);
 
+    uint64_t physicalMemory = 0;
+    size_t physicalMemoryLength = sizeof physicalMemory;
+    sysctlbyname("hw.memsize", &physicalMemory, &physicalMemoryLength, NULL, 0);
+
     NSString *txt = [NSString stringWithFormat:
         @"vm_running: %@\n"
         @"vm_status: %@\n"
@@ -543,6 +639,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"cpus: %d\n"
         @"ram_mb: %llu\n"
         @"avail_mem_mb: %llu\n"
+        @"physical_mem_mb: %llu\n"
+        @"host_lse: %d\n"
+        @"host_lse2: %d\n"
+        @"max_guest_ram_mb: %llu\n"
         @"jit_used_mb: %.1f\n"
         @"jit_cap_mb: %.0f\n"
         @"jit_full_flushes: %llu\n"
@@ -565,6 +665,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         _configuredCPUs,
         _configuredRamMB,
         [self availableMemoryMB],
+        physicalMemory >> 20,
+        winios_host_supports_lse() ? 1 : 0,
+        winios_host_supports_lse2() ? 1 : 0,
+        self.maximumGuestMemoryMB,
         (double)jitUsedBytes / (1024.0 * 1024.0),
         (double)jitCapBytes / (1024.0 * 1024.0),
         jitFullFlushes,
@@ -586,7 +690,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _vmRunning = NO;
     [self stopDiagTimer];
     [[UIApplication sharedApplication] setIdleTimerDisabled:NO];
-    _vmStatus = [NSString stringWithFormat:@"Stopped (%@)", reason];
+    if (_didMemoryWarningStop) {
+        _vmStatus = @"Memory pressure: guest halted; close the app if pressure persists.";
+        _didMemoryWarningStop = NO;
+    } else {
+        _vmStatus = [NSString stringWithFormat:@"Stopped (%@)", reason];
+    }
     dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
     [self notifyChanged];
 }

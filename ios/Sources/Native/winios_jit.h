@@ -30,6 +30,10 @@ WinIosDualMapping winios_jit_mapping(void);
 void *winios_jit_guest_ram(uint64_t *out_bytes);
 const char *winios_jit_status_text(void);
 size_t winios_available_memory_bytes(void);
+uint64_t winios_maximum_guest_ram_mb(void);
+void winios_jit_set_guest_ram_limit_mb(uint64_t memory_mb);
+bool winios_host_supports_lse(void);
+bool winios_host_supports_lse2(void);
 
 #ifdef __cplusplus
 }

@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/python3
+#!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 Build a Featherweight ("Tiny11 / IoT LTSC-grade") Windows 11 ARM64 image (`work/windows11_lite.img`)
@@ -24,6 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "work"
+WIMLIB_IMAGE = shutil.which("wimlib-imagex") or "wimlib-imagex"
 ESD = WORK / "downloads" / "Win11_24H2_ARM64_en-us.esd"
 WINVM = ROOT / "build" / "winvm"
 CODE_FD = WORK / "code.fd"
@@ -349,9 +350,9 @@ reg import X:\Windows\System32\opt_soft.reg >> "%LOGFILE%" 2>&1
 reg unload HKLM\OFFSOFT >> "%LOGFILE%" 2>&1
 reg unload HKLM\OFFSYS >> "%LOGFILE%" 2>&1
 
-echo [4/5] Applying zero-blur instant-UI settings to Ammaar and Default user hives... >> "%LOGFILE%"
-if exist "%WINDRV%\Users\Ammaar\NTUSER.DAT" (
-    reg load HKLM\OFFUSR "%WINDRV%\Users\Ammaar\NTUSER.DAT" >> "%LOGFILE%" 2>&1
+echo [4/5] Applying zero-blur instant-UI settings to WindowsiOS and Default user hives... >> "%LOGFILE%"
+if exist "%WINDRV%\Users\WindowsiOS\NTUSER.DAT" (
+    reg load HKLM\OFFUSR "%WINDRV%\Users\WindowsiOS\NTUSER.DAT" >> "%LOGFILE%" 2>&1
     reg import X:\Windows\System32\opt_usr.reg >> "%LOGFILE%" 2>&1
     reg unload HKLM\OFFUSR >> "%LOGFILE%" 2>&1
 )
@@ -447,7 +448,7 @@ def build_opt_winpe():
         stage = WORK / "_stage_opt_pe"
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir(parents=True, exist_ok=True)
-        run(["/opt/homebrew/bin/wimlib-imagex", "extract", ESD, "1", "/efi", "/boot", "/bootmgr.efi", f"--dest-dir={stage}"])
+        run([WIMLIB_IMAGE, "extract", ESD, "1", "/efi", "/boot", "/bootmgr.efi", f"--dest-dir={stage}"])
         for item in stage.iterdir():
             dest = pe_root / item.name
             if item.is_dir():
@@ -457,7 +458,7 @@ def build_opt_winpe():
 
         boot_wim = pe_root / "sources" / "boot.wim"
         boot_wim.parent.mkdir(parents=True, exist_ok=True)
-        run(["/opt/homebrew/bin/wimlib-imagex", "export", ESD, "2", boot_wim, "--compress=none", "--boot"])
+        run([WIMLIB_IMAGE, "export", ESD, "2", boot_wim, "--compress=none", "--boot"])
 
         files = {
             "startnet.cmd": STARTNET_CMD,
@@ -476,7 +477,7 @@ def build_opt_winpe():
             wim_cmds.append(f"add '{p}' '/Windows/System32/{name}'")
 
         run(
-            ["/opt/homebrew/bin/wimlib-imagex", "update", boot_wim, "1"],
+            [WIMLIB_IMAGE, "update", boot_wim, "1"],
             input=("\n".join(wim_cmds) + "\n").encode("utf-8"),
         )
         shutil.rmtree(stage, ignore_errors=True)

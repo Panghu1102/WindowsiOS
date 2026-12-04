@@ -69,7 +69,7 @@ extern uint64_t winios_brk_probe(void);
     } while (0)
 
 /* Executable JIT pages above 0x7000000000 hang on iOS 26/27 TXM devices.
- * Reserve a 512 MiB zero-fill block in __DATA at launch so it sits inside the
+ * Reserve a 384 MiB zero-fill block in __DATA at launch so it sits inside the
  * low < 0x180000000 window, then deallocate it immediately before debugserver's
  * `_M<size>,rx` allocation takes the first-fit hole. */
 #define WINIOS_JIT_LOW_LIMIT 0x7000000000ull
@@ -84,20 +84,52 @@ static struct sigaction g_prev_sigbus;
 static WinIosDualMapping g_mapping;
 static void *g_guest_ram;
 static uint64_t g_guest_ram_bytes;
+static uint64_t g_guest_ram_limit_mb = 2048;
+static uint64_t g_guest_ram_max_mb;
+static bool g_guest_ram_max_computed;
 static atomic_bool g_jit_live;
 static char g_status[256] = "Not initialized";
 
+uint64_t winios_maximum_guest_ram_mb(void) {
+    if (g_guest_ram_max_computed) return g_guest_ram_max_mb;
+    uint64_t physical_bytes = 0;
+    size_t length = sizeof physical_bytes;
+    if (sysctlbyname("hw.memsize", &physical_bytes, &length, NULL, 0) != 0) {
+        g_guest_ram_max_computed = true;
+        return 0;
+    }
+
+    uint64_t physical_mb = physical_bytes >> 20;
+    uint64_t available_mb = winios_available_memory_bytes() >> 20;
+    if (physical_mb <= 4096 || available_mb <= 1024) {
+        g_guest_ram_max_computed = true;
+        return 0;
+    }
+
+    uint64_t physical_limit = physical_mb - 4096;
+    uint64_t available_limit = available_mb - 1024;
+    uint64_t limit = physical_limit < available_limit ? physical_limit : available_limit;
+    if (limit > 3072) limit = 3072;
+    g_guest_ram_max_mb = limit & ~511ull;
+    g_guest_ram_max_computed = true;
+    return g_guest_ram_max_mb;
+}
+
+void winios_jit_set_guest_ram_limit_mb(uint64_t memory_mb) {
+    uint64_t maximum = winios_maximum_guest_ram_mb();
+    if (memory_mb < 2048 || maximum < 2048) return;
+    if (memory_mb > maximum) memory_mb = maximum;
+    g_guest_ram_limit_mb = memory_mb & ~511ull;
+}
+
 static void prealloc_ledger_exempt_ram(void) {
     if (g_guest_ram) return;
-    uint64_t phys_mem = 0;
-    size_t len = sizeof phys_mem;
-    sysctlbyname("hw.memsize", &phys_mem, &len, NULL, 0);
-    uint64_t phys_mb = phys_mem >> 20;
-    /* Size Guest RAM to fit comfortably within iOS 36-bit user VA ceiling alongside TXM JIT RX/RW + JIT tables */
-    static const uint64_t candidates_mb[] = {4608, 4096, 3584, 3072, 2560, 2048};
+    uint64_t maximum_mb = winios_maximum_guest_ram_mb();
+    uint64_t available_mb = winios_available_memory_bytes() >> 20;
+    static const uint64_t candidates_mb[] = {3072, 2560, 2048};
     for (size_t i = 0; i < sizeof(candidates_mb) / sizeof(candidates_mb[0]); i++) {
         uint64_t mb = candidates_mb[i];
-        if (phys_mb > 0 && mb + 2560 > phys_mb) continue;
+        if (mb > maximum_mb || mb > g_guest_ram_limit_mb || available_mb < mb + 512) continue;
         uint8_t *p = hv_alloc_no_footprint(mb << 20);
         if (p) {
             g_guest_ram = p;
@@ -107,7 +139,9 @@ static void prealloc_ledger_exempt_ram(void) {
             return;
         }
     }
-    WINIOS_LOG("ledger-exempt Guest RAM pre-allocation unavailable; will fall back at VM start");
+    WINIOS_LOG("safe Guest RAM pre-allocation unavailable (limit=%llu MiB available=%llu MiB requested=%llu MiB)",
+               (unsigned long long)maximum_mb, (unsigned long long)available_mb,
+               (unsigned long long)g_guest_ram_limit_mb);
 }
 
 static void set_status(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -158,6 +192,30 @@ size_t winios_available_memory_bytes(void) {
 #else
     return 4ull << 30;
 #endif
+}
+
+bool winios_host_supports_lse(void) {
+#if defined(__aarch64__)
+    static const char *const feature_names[] = {
+        "hw.optional.arm.FEAT_LSE",
+        "hw.optional.armv8_1_atomics",
+    };
+    for (size_t i = 0; i < sizeof(feature_names) / sizeof(feature_names[0]); i++) {
+        int supported = 0;
+        size_t length = sizeof supported;
+        if (sysctlbyname(feature_names[i], &supported, &length, NULL, 0) == 0) return supported != 0;
+    }
+#endif
+    return false;
+}
+
+bool winios_host_supports_lse2(void) {
+#if defined(__aarch64__)
+    int supported = 0;
+    size_t length = sizeof supported;
+    if (sysctlbyname("hw.optional.arm.FEAT_LSE2", &supported, &length, NULL, 0) == 0) return supported != 0;
+#endif
+    return false;
 }
 
 static void release_low_hold(size_t bytes) {

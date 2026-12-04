@@ -22,6 +22,9 @@ typedef void (^WinIOSStateCallback)(void);
 @property (nonatomic, readonly) uint32_t framebufferHeight;
 @property (nonatomic, readonly) uint64_t presentedFrames;
 @property (nonatomic, readonly) uint64_t availableMemoryMB;
+@property (nonatomic, readonly) uint64_t maximumGuestMemoryMB;
+@property (nonatomic, readonly) uint64_t guestMemoryMB;
+@property (nonatomic, readonly) NSString *windowsDiskImageName;
 @property (nonatomic, readonly) BOOL usbKeyboardReady;
 @property (nonatomic, readonly) BOOL usbTabletReady;
 @property (nonatomic, readonly) uint64_t usbEventsDelivered;
@@ -36,6 +39,8 @@ typedef void (^WinIOSStateCallback)(void);
 
 - (BOOL)hasProvisionedMachine;
 - (BOOL)needsSparseUnpack;
+- (void)setGuestMemoryMB:(uint64_t)memoryMB;
+- (BOOL)importWindowsImageAtURL:(NSURL *)url error:(NSError **)error;
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer;
 - (void)bindMetalLayer:(nullable CAMetalLayer *)layer;
 

@@ -1,0 +1,234 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Xcode build configuration
+        required: true
+        default: Release
+        type: choice
+        options:
+          - Debug
+          - Release
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and package iOS app
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      CONFIGURATION: ${{ github.event_name == 'workflow_dispatch' && inputs.configuration || 'Release' }}
+      APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version | tee build-xcode-version.txt
+          xcrun --sdk iphoneos --show-sdk-version | tee -a build-xcode-version.txt
+
+      - name: Install build tools
+        run: |
+          brew install actionlint meson ninja pkg-config xcodegen
+          {
+            actionlint -version
+            xcodegen --version
+            meson --version
+            ninja --version
+            pkg-config --version
+            python3 --version
+          } | tee build-tool-versions.txt
+          actionlint .github/workflows/build-ipa.yml
+
+      - name: Cache dependency sources and outputs
+        uses: actions/cache@0c45773b623bea8c8e75f6c82d208c3cf94ea4f9 # v4.2.3
+        with:
+          path: |
+            ios/deps
+            work/ios_deps_build/sources
+            work/ios_deps_build/src
+            work/ios_deps_build/sysroot
+            work/ios_deps_build/stamps
+          key: ios-deps-macos-15-xcode16-${{ hashFiles('scripts/build_ios_deps.sh') }}
+
+      - name: Prepare build record
+        run: |
+          mkdir -p build/ci-logs
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="1.0.${GITHUB_RUN_NUMBER}"
+          fi
+          {
+            echo "version=$VERSION"
+            echo "configuration=$CONFIGURATION"
+            echo "ref=$GITHUB_REF"
+            echo "commit=$GITHUB_SHA"
+            echo "runner=$RUNNER_OS"
+            echo "signing=unsigned (not yet configured)"
+          } | tee build/ci-logs/build-configuration.txt
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Build iOS dependencies
+        run: |
+          set -o pipefail
+          ./scripts/build_ios_deps.sh 2>&1 | tee build/ci-logs/build-ios-deps.log
+
+      - name: Compile native VM archive and core tests
+        run: |
+          set -o pipefail
+          make ios-lib test-core 2>&1 | tee build/ci-logs/build-native.log
+          python3 -m unittest tools/windows-image/test_inspect_image.py tests/test_validate_ipa.py \
+            2>&1 | tee build/ci-logs/python-tests.log
+
+      - name: Generate Xcode project
+        run: |
+          set -o pipefail
+          xcodegen generate --spec ios/project.yml 2>&1 | tee build/ci-logs/xcodegen.log
+
+      - name: Import development signing credentials
+        id: signing
+        if: ${{ env.APPLE_CERTIFICATE_BASE64 != '' && env.APPLE_CERTIFICATE_PASSWORD != '' && env.PROVISIONING_PROFILE_BASE64 != '' && env.KEYCHAIN_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+          PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 -D > "$CERT_PATH"
+          printf '%s' "$PROVISIONING_PROFILE_BASE64" | base64 -D > "$PROFILE_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security cms -D -i "$PROFILE_PATH" -o "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")
+          TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/profile.plist")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          {
+            echo "configured=true"
+            echo "profile_uuid=$PROFILE_UUID"
+            echo "profile_name=$PROFILE_NAME"
+            echo "team_id=$TEAM_ID"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Report unsigned configuration
+        if: ${{ steps.signing.outcome != 'success' }}
+        run: echo "Signing secrets are incomplete; this run will produce an unsigned IPA."
+
+      - name: Archive iOS application
+        run: |
+          set -o pipefail
+          BUILD_SETTINGS=(
+            "MARKETING_VERSION=$VERSION"
+            "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER"
+          )
+          if [[ "${{ steps.signing.outputs.configured }}" == "true" ]]; then
+            BUILD_SETTINGS+=(
+              "CODE_SIGNING_ALLOWED=YES"
+              "CODE_SIGNING_REQUIRED=YES"
+              "CODE_SIGN_STYLE=Manual"
+              "CODE_SIGN_IDENTITY=Apple Development"
+              "DEVELOPMENT_TEAM=${{ steps.signing.outputs.team_id }}"
+              "PROVISIONING_PROFILE=${{ steps.signing.outputs.profile_uuid }}"
+              "PROVISIONING_PROFILE_SPECIFIER=${{ steps.signing.outputs.profile_name }}"
+            )
+          else
+            BUILD_SETTINGS+=(
+              "CODE_SIGNING_ALLOWED=NO"
+              "CODE_SIGNING_REQUIRED=NO"
+              "CODE_SIGN_IDENTITY="
+            )
+          fi
+          xcodebuild \
+            -project ios/WindowsiOS.xcodeproj \
+            -scheme WindowsiOS \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -archivePath "build/WindowsiOS-${CONFIGURATION}.xcarchive" \
+            "${BUILD_SETTINGS[@]}" \
+            archive 2>&1 | tee build/ci-logs/xcodebuild-archive.log
+
+      - name: Package signed IPA
+        if: ${{ steps.signing.outputs.configured == 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/export
+          cat > build/export-options.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>development</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${{ steps.signing.outputs.team_id }}</string>
+            <key>provisioningProfiles</key><dict>
+              <key>me.ammaar.windowsios</key><string>${{ steps.signing.outputs.profile_name }}</string>
+            </dict>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "build/WindowsiOS-${CONFIGURATION}.xcarchive" \
+            -exportPath build/export \
+            -exportOptionsPlist build/export-options.plist \
+            2>&1 | tee build/ci-logs/xcodebuild-export.log
+          mv build/export/WindowsiOS.ipa "build/WindowsiOS-Universal-v${VERSION}-${CONFIGURATION}.ipa"
+          echo "signing=development-signed" >> build/ci-logs/build-configuration.txt
+
+      - name: Package unsigned IPA
+        if: ${{ steps.signing.outputs.configured != 'true' }}
+        run: |
+          set -euo pipefail
+          APP_PATH="build/WindowsiOS-${CONFIGURATION}.xcarchive/Products/Applications/WindowsiOS.app"
+          test -d "$APP_PATH"
+          mkdir -p build/unsigned/Payload
+          ditto "$APP_PATH" build/unsigned/Payload/WindowsiOS.app
+          (cd build/unsigned && /usr/bin/zip -qry "../WindowsiOS-Universal-v${VERSION}-${CONFIGURATION}.ipa" Payload)
+          echo "signing=unsigned" >> build/ci-logs/build-configuration.txt
+
+      - name: Validate IPA
+        run: |
+          python3 tools/validate_ipa.py \
+            "build/WindowsiOS-Universal-v${VERSION}-${CONFIGURATION}.ipa" \
+            --report build/ci-logs/ipa-validation.json \
+            2>&1 | tee build/ci-logs/ipa-validation.log
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: WindowsiOS-Universal-v${{ env.VERSION }}-${{ env.CONFIGURATION }}
+          path: build/WindowsiOS-Universal-v${{ env.VERSION }}-${{ env.CONFIGURATION }}.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build records
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: WindowsiOS-build-records-${{ github.run_number }}
+          path: |
+            build/ci-logs/
+            build-xcode-version.txt
+            build-tool-versions.txt
+          if-no-files-found: warn
+          retention-days: 30

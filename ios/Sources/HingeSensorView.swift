@@ -96,7 +96,7 @@ final class PointerController {
     }
 }
 
-/// Manages scene geometry orientation so Clamshell Laptop Mode aligns horizontally across the iPhone Duo fold.
+/// Optional posture/orientation support for devices that expose UIHingeInteraction.
 @MainActor
 enum SceneOrientationController {
     private static var currentPreferred: UIInterfaceOrientationMask = .portrait
@@ -108,8 +108,7 @@ enum SceneOrientationController {
             ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
     }
 
-    /// When entering Laptop Mode on the unfolded iPhone Duo inner canvas (951x669 -> 669x951),
-    /// rotate to Portrait so the physical hinge runs horizontally between the top screen and bottom keyboard deck.
+    /// Rotate a landscape viewport to portrait when the optional clamshell layout is selected.
     static func alignForLaptopPostureIfLandscape(size: CGSize) {
         guard size.width > size.height, max(size.width, size.height) > 780 else { return }
         guard let scene = activeWindowScene() else { return }

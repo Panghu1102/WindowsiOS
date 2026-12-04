@@ -30,7 +30,7 @@ for attempt in 1 2 3 4 5; do
     sleep 2
 done
 
-read -r PID CORE_ID < <(/opt/homebrew/bin/python3 -c "
+read -r PID CORE_ID < <(python3 -c "
 import json
 d = json.load(open('$LAUNCH_JSON'))
 pid = d['result']['process']['processIdentifier']

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import SwiftUI
+import UniformTypeIdentifiers
 import UIKit
 
 struct SessionView: View {
     @ObservedObject var vm: VMViewModel
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
+    @State private var isImportingWindowsImage = false
 
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
-            let laptopActive = vm.isLaptopLayoutActive(for: size)
+            let laptopActive = vm.isLaptopLayoutActive()
 
             ZStack {
                 Color(red: 0.02, green: 0.025, blue: 0.04).ignoresSafeArea()
@@ -47,6 +49,20 @@ struct SessionView: View {
                 SafariSheet(url: item.url)
                     .ignoresSafeArea()
                     .preferredColorScheme(.dark)
+            }
+            .fileImporter(
+                isPresented: $isImportingWindowsImage,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case let .success(urls):
+                    if let url = urls.first {
+                        vm.importWindowsImage(at: url)
+                    }
+                case let .failure(error):
+                    vm.reportImageImportError(error)
+                }
             }
         }
         .ignoresSafeArea()
@@ -328,7 +344,7 @@ struct SessionView: View {
     private func surfaceStudioFooterStrip(viewportSize: CGSize) -> some View {
         VStack(spacing: 10) {
             HStack {
-                Text("DEVICE_NAME = SURFACE_DUO_ULTRA")
+                Text("RESPONSIVE iPHONE / iPAD DISPLAY")
                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                     .tracking(1.1)
                     .foregroundStyle(Color(red: 0.72, green: 0.80, blue: 0.95).opacity(0.55))
@@ -566,21 +582,54 @@ struct SessionView: View {
         VStack(spacing: laptopActive ? 11 : 16) {
             HStack(spacing: 9) {
                 WindowsLogoMark(size: laptopActive ? 14 : 17, color: .white)
-                Text("SURFACE LAPTOP ULTRA")
+                Text("WINDOWSIOS")
                     .font(.system(size: laptopActive ? 13.5 : 15.5, weight: .semibold, design: .monospaced))
                     .tracking(2.0)
                     .foregroundStyle(.white)
             }
 
-            Text("DEVICE_NAME = IPHONE_DUO_ARM64")
+            Text(vm.deviceSummary.uppercased())
                 .font(.system(size: 10, weight: .regular, design: .monospaced))
-                .tracking(1.4)
                 .foregroundStyle(Color(red: 0.72, green: 0.82, blue: 1.0).opacity(0.65))
+                .multilineTextAlignment(.center)
 
             Text(vm.vmStatusText)
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(.white.opacity(0.82))
                 .multilineTextAlignment(.center)
+
+            HStack(spacing: 12) {
+                Button {
+                    isImportingWindowsImage = true
+                } label: {
+                    Label("Choose disk image", systemImage: "externaldrive")
+                }
+                .disabled(vm.isVMRunning || vm.isUnpacking)
+                .buttonStyle(.bordered)
+
+                Menu("RAM: \(vm.guestMemoryMB) MB") {
+                    ForEach([2048, 2560, 3072].map(UInt64.init).filter {
+                        $0 <= vm.maximumGuestMemoryMB
+                    }, id: \.self) { memory in
+                        Button("\(memory) MB") { vm.setGuestMemoryMB(memory) }
+                    }
+                }
+                .disabled(vm.isVMRunning || vm.isUnpacking || vm.maximumGuestMemoryMB < 2048)
+            }
+            .font(.system(size: 11, weight: .medium))
+
+            Text("Image: \(vm.windowsDiskImageName)")
+                .font(.system(size: 10, weight: .regular, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.58))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if let error = vm.imageImportError {
+                Text(error)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.red.opacity(0.9))
+                    .multilineTextAlignment(.center)
+            }
 
             if vm.isUnpacking {
                 ProgressView(value: vm.unpackProgress, total: 1.0)

@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/python3
+#!/usr/bin/env python3
 """
 Provision a ready-to-boot Windows 11 Pro ARM64 (24H2, Build 26100) GPT NVMe disk image
 and UEFI NVRAM vars file from the official Microsoft ARM64 retail ESD using our native
@@ -22,6 +22,7 @@ INST_IMG = WORK / "installer_v4.img"
 WIN_IMG = WORK / "windows11.img"
 CODE_FD = WORK / "code.fd"
 VARS_FD = WORK / "vars.fd"
+WIMLIB_IMAGE = shutil.which("wimlib-imagex") or "wimlib-imagex"
 
 STARTNET_CMD = r"""@echo off
 wpeinit
@@ -98,7 +99,7 @@ PANTHER_UNATTEND_XML = r"""<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <ComputerName>IPHONE-DUO</ComputerName>
+      <ComputerName>WINDOWSIOS-ARM64</ComputerName>
       <TimeZone>Eastern Standard Time</TimeZone>
     </component>
     <component name="Microsoft-Windows-Deployment" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
@@ -138,10 +139,10 @@ PANTHER_UNATTEND_XML = r"""<?xml version="1.0" encoding="utf-8"?>
               <Value></Value>
               <PlainText>true</PlainText>
             </Password>
-            <Description>Ammaar</Description>
-            <DisplayName>Ammaar</DisplayName>
+            <Description>WindowsiOS</Description>
+            <DisplayName>WindowsiOS</DisplayName>
             <Group>Administrators</Group>
-            <Name>Ammaar</Name>
+            <Name>WindowsiOS</Name>
           </LocalAccount>
         </LocalAccounts>
       </UserAccounts>
@@ -151,7 +152,7 @@ PANTHER_UNATTEND_XML = r"""<?xml version="1.0" encoding="utf-8"?>
           <PlainText>true</PlainText>
         </Password>
         <Enabled>true</Enabled>
-        <Username>Ammaar</Username>
+        <Username>WindowsiOS</Username>
       </AutoLogon>
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add">
@@ -185,7 +186,7 @@ def make_custom_boot_wim(dest_boot_wim: Path):
     dest_boot_wim.parent.mkdir(parents=True, exist_ok=True)
     if dest_boot_wim.exists():
         dest_boot_wim.unlink()
-    run(["/opt/homebrew/bin/wimlib-imagex", "export", ESD, "2", dest_boot_wim, "--compress=LZX", "--boot"])
+    run([WIMLIB_IMAGE, "export", ESD, "2", dest_boot_wim, "--compress=LZX", "--boot"])
     snet = WORK / "startnet.cmd"
     unat = WORK / "unattend_panther.xml"
     snet.write_text(STARTNET_CMD.replace("\n", "\r\n"), encoding="utf-8")
@@ -194,7 +195,7 @@ def make_custom_boot_wim(dest_boot_wim: Path):
         f"add '{snet}' '/Windows/System32/startnet.cmd'\n"
         f"add '{unat}' '/Windows/System32/unattend_panther.xml'\n"
     ).encode("utf-8")
-    run(["/opt/homebrew/bin/wimlib-imagex", "update", dest_boot_wim, "1"], input=cmds)
+    run([WIMLIB_IMAGE, "update", dest_boot_wim, "1"], input=cmds)
     snet.unlink(missing_ok=True)
     unat.unlink(missing_ok=True)
 
@@ -228,7 +229,7 @@ def build_two_partition_installer():
         stage_pe = WORK / "stage_pe_v4"
         shutil.rmtree(stage_pe, ignore_errors=True)
         stage_pe.mkdir(parents=True, exist_ok=True)
-        run(["/opt/homebrew/bin/wimlib-imagex", "extract", ESD, "1", "/efi", "/boot", "/bootmgr.efi", f"--dest-dir={stage_pe}"])
+        run([WIMLIB_IMAGE, "extract", ESD, "1", "/efi", "/boot", "/bootmgr.efi", f"--dest-dir={stage_pe}"])
         for item in stage_pe.iterdir():
             dest = pe_root / item.name
             if item.is_dir():
@@ -241,7 +242,7 @@ def build_two_partition_installer():
 
         # Export unsplit Windows 11 Pro (Index 6) directly onto ExFAT WINWIM!
         (wim_root / "sources").mkdir(parents=True, exist_ok=True)
-        run(["/opt/homebrew/bin/wimlib-imagex", "export", ESD, "6", wim_root / "sources" / "install.wim", "--compress=LZX"])
+        run([WIMLIB_IMAGE, "export", ESD, "6", wim_root / "sources" / "install.wim", "--compress=LZX"])
     finally:
         subprocess.run(["hdiutil", "detach", whole_disk], check=False)
 
@@ -312,7 +313,7 @@ def main():
     run_winvm_phase("phase1_dism", ["--disk1", str(INST_IMG)], WORK / "prov_phase1.png", max_minutes=40)
     shutil.copyfile(VARS_FD, WORK / "vars_post_dism.fd")
 
-    # Phase 2: Boot installed Windows 11 Pro ARM64 -> specialize -> reboot -> oobeSystem -> AutoLogon Ammaar -> clean shutdown
+    # Phase 2: Boot installed Windows 11 Pro ARM64 -> specialize -> reboot -> oobeSystem -> clean shutdown
     run_winvm_phase("phase2_oobe", [], WORK / "prov_phase2.png", max_minutes=60)
     shutil.copyfile(VARS_FD, WORK / "vars_clean.fd")
     print("SUCCESS: Windows 11 Pro ARM64 provisioned and cleanly shut down!", flush=True)
