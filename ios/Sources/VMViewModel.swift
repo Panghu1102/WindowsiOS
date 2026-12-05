@@ -58,12 +58,26 @@ enum DeckLayout: String, CaseIterable {
     }
 }
 
+enum WindowsBootMode: String, CaseIterable, Identifiable {
+    case installed = "installed"
+    case installer = "installer"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .installed: return "Installed Windows"
+        case .installer: return "Windows Installer (ISO)"
+        }
+    }
+}
+
 @MainActor
 final class VMViewModel: ObservableObject {
     @Published var isJITLive: Bool = false
     @Published var isDebuggerAttached: Bool = false
     @Published var isVMRunning: Bool = false
     @Published var isUnpacking: Bool = false
+    @Published var isImportingMedia: Bool = false
     @Published var unpackProgress: Double = 0
     @Published var jitStatusText: String = "Checking JIT..."
     @Published var vmStatusText: String = "Initializing..."
@@ -74,6 +88,9 @@ final class VMViewModel: ObservableObject {
     @Published var maximumGuestMemoryMB: UInt64 = 0
     @Published var guestMemoryMB: UInt64 = 2048
     @Published var windowsDiskImageName: String = "windows11.img"
+    @Published var windowsISOImageName: String = ""
+    @Published var bootMode: WindowsBootMode = .installed
+    @Published var mediaImportStatus: String = ""
     @Published var imageImportError: String? = nil
     @Published var deviceSummary: String = DeviceConfiguration.current.summary
 
@@ -235,6 +252,8 @@ final class VMViewModel: ObservableObject {
         maximumGuestMemoryMB = b.maximumGuestMemoryMB
         guestMemoryMB = b.guestMemoryMB
         windowsDiskImageName = b.windowsDiskImageName
+        windowsISOImageName = b.windowsISOImageName
+        bootMode = WindowsBootMode(rawValue: b.bootMode) ?? .installed
         usbKeyboardReady = b.usbKeyboardReady
         usbTabletReady = b.usbTabletReady
         usbEventsDelivered = b.usbEventsDelivered
@@ -246,7 +265,8 @@ final class VMViewModel: ObservableObject {
             _ = b.tryAcquireJIT(true)
         }
         syncFromBridge()
-        if b.isJITLive && !b.isVMRunning && !b.isUnpacking && b.hasProvisionedMachine() && !didAutoLaunchAttempt {
+        if b.isJITLive && !b.isVMRunning && !b.isUnpacking && !isImportingMedia &&
+            b.hasProvisionedMachine() && !didAutoLaunchAttempt {
             didAutoLaunchAttempt = true
             b.prepareAndStart(with: nil)
             syncFromBridge()
@@ -254,6 +274,7 @@ final class VMViewModel: ObservableObject {
     }
 
     func startOrRetry() {
+        guard !isImportingMedia else { return }
         didAutoLaunchAttempt = true
         WinIOSBridge.shared.prepareAndStart(with: nil)
         syncFromBridge()
@@ -265,13 +286,55 @@ final class VMViewModel: ObservableObject {
     }
 
     func importWindowsImage(at url: URL) {
+        guard !isImportingMedia else { return }
+        isImportingMedia = true
+        imageImportError = nil
+        mediaImportStatus = url.pathExtension.lowercased() == "iso"
+            ? "Importing and validating ISO…"
+            : "Importing disk image…"
+        let bridge = WinIOSBridge.shared
+        Task { @MainActor [weak self] in
+            let errorMessage = await Task.detached(priority: .userInitiated) { () -> String? in
+                do {
+                    try bridge.importWindowsImage(at: url)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            guard let self else { return }
+            self.isImportingMedia = false
+            self.syncFromBridge()
+            if let errorMessage {
+                self.imageImportError = errorMessage
+                self.mediaImportStatus = "Media import failed."
+            } else {
+                self.imageImportError = nil
+                self.mediaImportStatus = url.pathExtension.lowercased() == "iso"
+                    ? "ISO copied and validated; mounted read-only in installer mode."
+                    : "Disk image copied."
+            }
+        }
+    }
+
+    func setBootMode(_ mode: WindowsBootMode) {
+        guard !isVMRunning && !isUnpacking && !isImportingMedia else { return }
+        WinIOSBridge.shared.setBootMode(mode.rawValue)
+        bootMode = mode
+        mediaImportStatus = mode == .installer
+            ? "Installer mode attaches the selected ISO read-only; firmware boot selection may be required."
+            : "Installed Windows mode boots from the writable NVMe disk."
+    }
+
+    func createBlankInstallerDisk() {
         do {
-            try WinIOSBridge.shared.importWindowsImage(at: url)
+            try WinIOSBridge.shared.createBlankNVMeDisk(withSizeMB: 65_536)
+            syncFromBridge()
+            mediaImportStatus = "Created a separate blank 64 GiB NVMe installation target."
             imageImportError = nil
         } catch {
             imageImportError = error.localizedDescription
         }
-        syncFromBridge()
     }
 
     func reportImageImportError(_ error: Error) {

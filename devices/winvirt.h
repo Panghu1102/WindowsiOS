@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "acpi.h"
+#include "ahci.h"
 #include "disk.h"
 #include "fb_display.h"
 #include "fdt.h"
@@ -76,6 +77,7 @@ typedef struct HvWinVirt {
     HvVirtioNet *net;
     HvNvme *nvme0;
     HvNvme *nvme1;
+    HvAhci *ahci;
     HvXhci *usb;
     HvHda *hda;
     HvVirtioSnd *snd;
@@ -87,7 +89,7 @@ typedef struct HvWinVirt {
 uint8_t *hv_alloc_no_footprint(uint64_t size);
 int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_t ram_size,
                       void *prealloc_ram, const char *code_fd_path, const char *vars_fd_path,
-                      HvDisk *disk0, HvDisk *disk1, const uint8_t mac[6], int enable_sound);
+                      HvDisk *disk0, HvDisk *disk1, HvIso *cdrom, const uint8_t mac[6], int enable_sound);
 void hv_winvirt_reset_cpu(HvWinVirt *b);
 void hv_winvirt_power_button(HvWinVirt *b);
 

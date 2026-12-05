@@ -27,6 +27,7 @@ static int ncpus = 1;
 static HvWinVirt board;
 static HvDisk disk0 = {.fd = -1};
 static HvDisk disk1 = {.fd = -1};
+static HvIso cdrom0 = {.fd = -1};
 static int net_on;
 static int share_on;
 static _Atomic int stop_requested;
@@ -162,14 +163,30 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         d0_ptr = &disk0;
     }
     if (c->disk1 && *c->disk1) {
-        if (hv_disk_open(&disk1, c->disk1, 0, 1) != 0)
+        if (hv_disk_open(&disk1, c->disk1, 0, 1) != 0) {
+            hv_disk_close(&disk0);
             return fail(err, errlen, "Cannot open secondary/installer disk image.");
+        }
         d1_ptr = &disk1;
+    }
+    HvIso *cdrom_ptr = NULL;
+    if (c->cdrom0 && *c->cdrom0) {
+        if (hv_iso_open(&cdrom0, c->cdrom0) != 0) {
+            if (disk0.fd >= 0) hv_disk_close(&disk0);
+            if (disk1.fd >= 0) hv_disk_close(&disk1);
+            return fail(err, errlen, "Cannot open or validate ISO image for the virtual CD-ROM.");
+        }
+        cdrom_ptr = &cdrom0;
     }
 
     size_t jit = c->jit_bytes ? c->jit_bytes : ((size_t)768 << 20);
     int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
-    if (r != 0) return fail(err, errlen, "Cannot initialize ARM64 JIT region (is JIT active?).");
+    if (r != 0) {
+        hv_iso_close(&cdrom0);
+        hv_disk_close(&disk0);
+        hv_disk_close(&disk1);
+        return fail(err, errlen, "Cannot initialize ARM64 JIT region (is JIT active?).");
+    }
 
 #if TARGET_OS_IPHONE
     /* Defer synchronous guest NVMe FLUSH fsyncs on iOS APFS NAND; explicit host checkpoints call hv_disk_sync(). */
@@ -185,7 +202,10 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     uint64_t ram_bytes = (c->ram_mb ? c->ram_mb : 4096ULL) << 20;
     static const uint8_t mac[6] = {0x02, 0x57, 0x49, 0x4e, 0x00, 0x01};
     if (hv_winvirt_create(&board, &m, cpus, ncpus, ram_bytes, c->prealloc_ram, c->code_fd, c->vars_fd,
-                          d0_ptr, d1_ptr, mac, c->enable_sound) != 0) {
+                          d0_ptr, d1_ptr, cdrom_ptr, mac, c->enable_sound) != 0) {
+        if (cdrom0.fd >= 0) hv_iso_close(&cdrom0);
+        if (disk0.fd >= 0) hv_disk_close(&disk0);
+        if (disk1.fd >= 0) hv_disk_close(&disk1);
         return fail(err, errlen, "Cannot create virtual ARM64 Windows board (insufficient RAM or missing firmware).");
     }
     hv_winvirt_reset_cpu(&board);
@@ -264,6 +284,16 @@ void hv_winvm_flush_disks(void) {
     if (disk0.fd >= 0) hv_disk_sync(&disk0);
 }
 
+static void close_storage(void) {
+    if (board.ahci) {
+        hv_ahci_destroy(board.ahci);
+        board.ahci = NULL;
+    }
+    hv_iso_close(&cdrom0);
+    hv_disk_close(&disk0);
+    hv_disk_close(&disk1);
+}
+
 int hv_winvm_run_cpu0(void) {
     prepare_cpu_thread();
     for (;;) {
@@ -304,6 +334,9 @@ int hv_winvm_run_cpu0(void) {
             spawn_secondaries();
             continue;
         }
+        join_secondaries();
+        hv_winvm_flush_disks();
+        close_storage();
         return r;
     }
 }

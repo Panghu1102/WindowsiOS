@@ -8,10 +8,10 @@ SLIRP_LIBS = $(shell pkg-config --libs slirp)
 
 CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
        $(B)/exception.o $(B)/sysreg.o $(B)/machine.o
-HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o
+HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/iso.o
 ENGINE = $(CORE) $(HOST)
 
-DEV = $(B)/acpi.o $(B)/fb_display.o $(B)/fb_metal.o $(B)/fdt.o $(B)/fw_cfg.o $(B)/gicv3.o $(B)/hda.o \
+DEV = $(B)/acpi.o $(B)/ahci.o $(B)/fb_display.o $(B)/fb_metal.o $(B)/fdt.o $(B)/fw_cfg.o $(B)/gicv3.o $(B)/hda.o \
       $(B)/nvme.o $(B)/pcie.o $(B)/pflash.o $(B)/pl011.o $(B)/pl031.o $(B)/pl061.o $(B)/timer.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_input.o $(B)/virtio_net.o $(B)/virtio_snd.o \
       $(B)/winvirt.o $(B)/xhci.o
@@ -24,8 +24,10 @@ MAC_FRAMEWORKS = -framework Cocoa -framework Foundation -framework QuartzCore -f
 
 CORE_TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
              $(B)/test_mmu $(B)/test_exc
+HOST_TESTS = $(B)/test_iso
+DEVICE_TESTS = $(B)/test_ahci
 
-all: $(CORE_TESTS) $(B)/hvsparse $(B)/winvm
+all: $(CORE_TESTS) $(HOST_TESTS) $(DEVICE_TESTS) $(B)/hvsparse $(B)/winvm
 
 # mmu.c: no SIMD (hv_tlb_refill runs with the guest's SIMD registers live).
 $(B)/mmu.o: core/mmu.c core/*.h host/*.h | $(B)
@@ -52,6 +54,12 @@ $(B)/test_classify: tests/test_classify.c tests/classify_cases.s $(B)/classify.o
 	$(CC) $(CFLAGS) $^ -o $@
 $(B)/test_jit_region: tests/test_jit_region.c $(B)/jit_region.o
 	$(CC) $(CFLAGS) $^ -o $@
+$(B)/iso.o: host/iso.c host/iso.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(B)/test_iso: tests/test_iso.c $(B)/iso.o
+	$(CC) $(CFLAGS) $^ -o $@
+$(B)/test_ahci: tests/test_ahci.c $(B)/ahci.o $(B)/pcie.o $(B)/iso.o
+	$(CC) $(CFLAGS) $^ -o $@
 $(B)/test_operands: tests/test_operands.c tests/operand_cases.s $(B)/operands.o
 	$(CC) $(CFLAGS) $^ -o $@
 $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
@@ -63,8 +71,10 @@ $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
-test-core: $(CORE_TESTS)
+test-core: $(CORE_TESTS) $(HOST_TESTS) $(DEVICE_TESTS)
 	@ulimit -s 65520; for t in $(CORE_TESTS); do echo "== $$t"; $$t || exit 1; done
+	@for t in $(HOST_TESTS); do echo "== $$t"; $$t || exit 1; done
+	@for t in $(DEVICE_TESTS); do echo "== $$t"; $$t || exit 1; done
 
 $(B):
 	mkdir -p $(B)
@@ -78,7 +88,7 @@ IOS_OBJCFLAGS = -fobjc-arc -Wall -Wextra -O2 -g -Icore -Ihost -Idevices
 IB = build/ios
 
 IOS_C_SRC = $(wildcard core/*.c) \
-            host/jit_region.c host/disk.c host/winvm.c host/net_slirp.c host/share.c \
+            host/jit_region.c host/disk.c host/iso.c host/winvm.c host/net_slirp.c host/share.c \
             host/audio_mac.c host/hvsparse.c host/prof_ios.c \
             $(wildcard devices/*.c)
 IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_C_SRC)) $(IB)/host/enter.o $(IB)/devices/fb_metal.o
