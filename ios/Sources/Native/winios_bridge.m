@@ -347,7 +347,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (BOOL)importWindowsImageAtURL:(NSURL *)url error:(NSError **)error {
-    NSString *extension = url.pathExtension.lowercaseString;
+    NSString *originalExtension = url.pathExtension;
+    NSString *extension = originalExtension.lowercaseString;
     BOOL isISO = [extension isEqualToString:@"iso"];
     if (!isISO && ![@[@"img", @"raw", @"hvsparse"] containsObject:extension]) {
         if (error) *error = [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:1
@@ -365,7 +366,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         NSString *dir = [self machineDirectory];
         NSString *baseName = [url.lastPathComponent stringByDeletingPathExtension];
         NSString *name = [NSString stringWithFormat:@"%@-%@.%@", baseName,
-                          [NSUUID UUID].UUIDString.lowercaseString, extension];
+                          [NSUUID UUID].UUIDString.lowercaseString, originalExtension];
         NSURL *destination = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:name]];
         NSError *copyError = nil;
         if (![[NSFileManager defaultManager] copyItemAtURL:url toURL:destination error:&copyError]) {

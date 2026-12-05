@@ -26,10 +26,10 @@ make -C BaseTools
 build -a AARCH64 -t GCC5 -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc
 ```
 
-The patch adds `SataControllerDxe`, `AtaAtapiPassThru`, `AtaBusDxe`,
-`ScsiBusDxe`, and `ScsiDiskDxe` to the firmware build and flash-volume
-configuration. The existing ArmVirtQemu configuration supplies PCI discovery,
-El Torito partition parsing, and FAT/UDF filesystem support.
+The patch adds `SataControllerDxe`, `AtaAtapiPassThru`, and `AtaBusDxe` to the
+firmware build and flash-volume configuration. The existing ArmVirtQemu flash
+volume already includes `ScsiBusDxe` and `ScsiDiskDxe`; it also supplies PCI
+discovery, El Torito partition parsing, and FAT/UDF filesystem support.
 
 The patch is a firmware build starting point, not a claim that the resulting
 binary has booted this VM. In particular, EDK2's ATA/ATAPI INF metadata does

@@ -20,6 +20,7 @@
 #define AHCI_PX_CMD 0x18u
 #define AHCI_PX_SIG 0x24u
 #define AHCI_PX_SSTS 0x28u
+#define AHCI_PX_SCTL 0x2cu
 #define AHCI_PX_CI 0x38u
 
 static int failures;
@@ -176,6 +177,28 @@ static void issue_packet(HvAhci *a, const uint8_t *cdb, uint8_t cdb_len,
     bar_write(a, 0x100 + AHCI_PX_CI, 1);
 }
 
+static void issue_identify_packet(HvAhci *a, uint64_t data_pa, uint32_t data_len) {
+    const uint64_t clb = 0x101000;
+    const uint64_t fb = 0x102000;
+    const uint64_t table = 0x103000;
+    memset(guest_ram + (clb - 0x100000), 0, 0x1000);
+    memset(guest_ram + (table - 0x100000), 0, 0x1000);
+    uint8_t *header = guest_ram + (clb - 0x100000);
+    put_le16(header, 5); /* CFL=5, ATA command (not an ATAPI packet) */
+    put_le16(header + 2, 1);
+    put_le64(header + 8, table);
+    uint8_t *fis = guest_ram + (table - 0x100000);
+    fis[0] = 0x27;
+    fis[1] = 0x80;
+    fis[2] = 0xa1; /* IDENTIFY PACKET DEVICE */
+    uint8_t *prd = guest_ram + (table - 0x100000) + 0x80;
+    put_le64(prd, data_pa);
+    put_le32(prd + 12, data_len - 1);
+    bar_write(a, 0x100 + AHCI_PX_CLB, (uint32_t)clb);
+    bar_write(a, 0x100 + AHCI_PX_FB, (uint32_t)fb);
+    bar_write(a, 0x100 + AHCI_PX_CI, 1);
+}
+
 int main(void) {
     char path[64];
     int fd = make_iso(path);
@@ -198,6 +221,7 @@ int main(void) {
     check("PCI AHCI class code", a->pci.config[0x0b] == 1 && a->pci.config[0x0a] == 6 &&
           a->pci.config[0x09] == 1);
     check("one active port", bar_read(a, AHCI_PI) == 1);
+    check("advertised link generation matches port", ((bar_read(a, 0) >> 20) & 0xf) == 2);
     check("ATAPI signature", bar_read(a, 0x100 + AHCI_PX_SIG) == 0xeb140101u);
     check("optical link online", bar_read(a, 0x100 + AHCI_PX_SSTS) == 0x123u);
 
@@ -209,8 +233,17 @@ int main(void) {
     check("stopped port rejects command", (bar_read(a, 0x100 + AHCI_PX_IS) & (1u << 30)) != 0);
     bar_write(a, 0x100 + AHCI_PX_IS, 0xffffffffu);
     bar_write(a, 0x100 + AHCI_PX_CMD, (1u << 0) | (1u << 4));
-    issue_packet(a, cdb, 12, 0x105000, 2048);
+    issue_identify_packet(a, 0x105000, 512);
     uint8_t *inquiry = guest_ram + (0x105000 - 0x100000);
+    check("identify packet reports removable CD-ROM and 12-byte packets",
+          inquiry[0] == 0x80 && inquiry[1] == 0x85);
+    check("identify packet reports model string",
+          inquiry[54] == 'I' && inquiry[55] == 'W' &&
+          inquiry[56] == 'I' && inquiry[57] == 'N');
+    check("identify packet reports 512 bytes transferred",
+          get_le32(guest_ram + (0x101004 - 0x100000)) == 512);
+
+    issue_packet(a, cdb, 12, 0x105000, 2048);
     check("inquiry identifies CD-ROM", inquiry[0] == 5 && (inquiry[1] & 0x80) &&
           !memcmp(inquiry + 8, "WINIOS", 6));
     check("command slot completed", bar_read(a, 0x100 + AHCI_PX_CI) == 0);
@@ -274,6 +307,12 @@ int main(void) {
     cdb[4] = 18;
     issue_packet(a, cdb, 12, 0x105000, 2048);
     check("sense reports read-only media", inquiry[2] == 0x07 && inquiry[12] == 0x27);
+
+    bar_write(a, 0x100 + AHCI_PX_SCTL, 1);
+    check("COMRESET drops the optical link", bar_read(a, 0x100 + AHCI_PX_SSTS) == 1);
+    bar_write(a, 0x100 + AHCI_PX_SCTL, 0);
+    check("link reset rediscovers the ATAPI device",
+          bar_read(a, 0x100 + AHCI_PX_SIG) == 0xeb140101u);
 
     hv_ahci_destroy(a);
     check("device removed from PCIe bus", bus.dev[0] == NULL);

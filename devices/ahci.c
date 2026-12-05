@@ -83,6 +83,15 @@ static void set_sense(HvAhci *a, uint8_t key, uint8_t asc, uint8_t ascq) {
     a->sense_ascq = ascq;
 }
 
+static void set_ata_string(uint8_t *identify, unsigned first_word, unsigned word_count,
+                           const char *value) {
+    size_t length = strlen(value);
+    for (unsigned i = 0; i < word_count * 2; i++) {
+        uint8_t c = i < length ? (uint8_t)value[i] : (uint8_t)' ';
+        identify[first_word * 2 + (i ^ 1u)] = c;
+    }
+}
+
 static void update_irq(HvAhci *a) {
     a->is = (a->port.is & a->port.ie) ? 1u : 0u;
     int active = (a->ghc & AHCI_GHC_IE) && a->is;
@@ -106,6 +115,25 @@ static int prdt_copy_to_guest(HvAhci *a, const AhciPrd *prdt, uint16_t count,
         offset = 0;
     }
     return length ? -1 : 0;
+}
+
+static int identify_packet(HvAhci *a, const AhciPrd *prdt, uint16_t nprd, uint64_t total,
+                           uint32_t *transferred) {
+    uint8_t identify[512] = {0};
+    identify[0] = 0x80; /* ATAPI CD-ROM, removable, 12-byte command packets */
+    identify[1] = 0x85;
+    identify[98] = 0x00;
+    identify[99] = 0x01; /* DMA supported */
+    identify[126] = 0x01; /* Multiword DMA mode 0 supported */
+    identify[176] = 0x01; /* Ultra DMA mode 0 supported */
+    identify[106] = 0x04; /* Word 53: word 88 is valid */
+    set_ata_string(identify, 10, 10, "WINIOS00000000000001");
+    set_ata_string(identify, 23, 4, "1.0");
+    set_ata_string(identify, 27, 20, "WINIOS VIRTUAL CD-ROM");
+    if (total < sizeof identify || !nprd ||
+        prdt_copy_to_guest(a, prdt, nprd, 0, identify, sizeof identify) != 0) return -1;
+    *transferred = sizeof identify;
+    return 0;
 }
 
 static int prdt_read(HvAhci *a, uint64_t table, uint16_t count, AhciPrd *prdt, uint64_t *total) {
@@ -330,24 +358,38 @@ static void process_command(HvAhci *a, uint32_t bit) {
     uint16_t nprd = le16(header + 2);
     uint64_t table = le64(header + 8);
     uint8_t fis[64];
-    if ((flags & 0x1fu) != 5 || (flags & (1u << 5)) == 0 || (flags & (1u << 6)) != 0 ||
+    int atapi = (flags & (1u << 5)) != 0;
+    if ((flags & 0x1fu) != 5 || (flags & (1u << 6)) != 0 ||
         nprd > AHCI_MAX_PRDT || table == 0 || (table & 0x7fu) != 0 ||
         table > UINT64_MAX - 0x80u - (uint64_t)nprd * 16u ||
         hv_phys_read(a->m, table, fis, sizeof fis) != 0) {
-        set_sense(a, 0x05, 0x24, 0x00); /* Invalid field in CDB */
         complete_command(a, bit, header_pa, 0, 1);
         return;
     }
-    uint8_t packet[16] = {0};
-    if (fis[0] != 0x27 || !(fis[1] & 0x80) || fis[2] != 0xa0 ||
-        hv_phys_read(a->m, table + 0x40, packet, sizeof packet) != 0) {
+    if (fis[0] != 0x27 || !(fis[1] & 0x80)) {
         complete_command(a, bit, header_pa, 0, 1);
         return;
     }
     AhciPrd prdt[AHCI_MAX_PRDT];
     uint64_t total = 0;
-    if (prdt_read(a, table, nprd, prdt, &total) != 0 ||
-        atapi_command(a, packet, prdt, nprd, total, &transferred) != 0) {
+    if (prdt_read(a, table, nprd, prdt, &total) != 0) {
+        complete_command(a, bit, header_pa, 0, 1);
+        return;
+    }
+    int command_result;
+    if (atapi && fis[2] == 0xa0) {
+        uint8_t packet[16] = {0};
+        if (hv_phys_read(a->m, table + 0x40, packet, sizeof packet) != 0) {
+            complete_command(a, bit, header_pa, 0, 1);
+            return;
+        }
+        command_result = atapi_command(a, packet, prdt, nprd, total, &transferred);
+    } else if (!atapi && fis[2] == 0xa1) {
+        command_result = identify_packet(a, prdt, nprd, total, &transferred);
+    } else {
+        command_result = -1;
+    }
+    if (command_result != 0) {
         complete_command(a, bit, header_pa, transferred, 1);
         return;
     }
@@ -391,7 +433,7 @@ static uint64_t ahci_bar_read(HvPciDev *pci, int bar, uint64_t off, unsigned siz
     if (bar != 5 || size != 4 || off > AHCI_BAR_SIZE - 4 || (off & 3)) return 0;
     pthread_mutex_lock(&a->mu);
     uint32_t value = 0;
-    if (off == AHCI_CAP) value = 0x80000000u; /* 64-bit DMA, one command slot, one port */
+    if (off == AHCI_CAP) value = 0x80200000u; /* Gen2, 64-bit DMA, one command slot, one port */
     else if (off == AHCI_GHC) value = a->ghc;
     else if (off == AHCI_IS) value = a->is;
     else if (off == AHCI_PI) value = 1;
@@ -433,7 +475,7 @@ static void ahci_bar_write(HvPciDev *pci, int bar, uint64_t off, uint64_t value,
         case AHCI_PX_SCTL:
             p->sctl = v;
             if ((v & 0x0fu) == 1) {
-                p->ssts = 0x100u;
+                p->ssts = 1u;
                 p->sig = 0;
             } else if ((v & 0x0fu) == 0) {
                 p->ssts = 0x123u;
