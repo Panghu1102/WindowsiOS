@@ -117,7 +117,7 @@ static void uart_stdout_cb(void *opaque, uint8_t c) {
 
 int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_t ram_size,
                       void *prealloc_ram, const char *code_fd_path, const char *vars_fd_path,
-                      HvDisk *disk0, HvDisk *disk1, const uint8_t mac[6], int enable_sound) {
+                      HvDisk *disk0, HvDisk *disk1, HvIso *cdrom, const uint8_t mac[6], int enable_sound) {
     memset(b, 0, sizeof *b);
     b->m = m;
     b->cpu = cpu;
@@ -193,8 +193,9 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
      *    Slot 1: VirtIO-Net  (1af4:1000)
      *    Slot 2: NVMe 0      (1b36:0010, serial WIN11IOS01 -> matches UEFI Boot0001!)
      *    Slot 3: xHCI USB 3  (1b36:000d, Port 1 Keyboard + Port 2 Absolute Tablet)
-     *    Slot 4: NVMe 1      (optional installer/secondary image)
-     *    Slot 5: VirtIO-Snd  (optional audio) */
+     *    Slot 4: Intel HDA   (optional audio)
+     *    Slot 5: NVMe 1      (optional secondary image)
+     *    Slot 6: AHCI/ATAPI  (optional read-only ISO) */
     b->pcie = hv_pcie_create(m, b->gic, WINVIRT_PCIE_ECAM_PA, WINVIRT_PCIE_ECAM_SZ,
                              WINVIRT_PCIE_MMIO_PA, WINVIRT_PCIE_MMIO_SZ, WINVIRT_INTID_PCIE);
     hv_pcie_add_pio(b->pcie, WINVIRT_PCIE_PIO_PA, WINVIRT_PCIE_PIO_SZ);
@@ -208,6 +209,8 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     b->usb = hv_xhci_create(m, b->pcie);
     b->hda = hv_hda_create(m, b->pcie);
     if (disk1) b->nvme1 = hv_nvme_create(m, b->pcie, disk1, "WIN11INST");
+    if (cdrom) b->ahci = hv_ahci_create(m, b->pcie, cdrom);
+    if (cdrom && !b->ahci) return -1;
     (void)enable_sound;
 
     m->tick = tick;

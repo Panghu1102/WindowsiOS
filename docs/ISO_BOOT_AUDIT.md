@@ -17,12 +17,16 @@ AHCI controller can instead use its standard memory-mapped BAR.
 ## Firmware boundary
 
 The board maps externally supplied `code.fd` and persistent `vars.fd` files to
-pflash. No EDK2 source, firmware binary, or firmware build configuration is
-checked in. Therefore the exact firmware's PCI/AHCI, ATAPI, ISO filesystem,
-El Torito, and ARM64 EFI application support cannot be established from this
-repository. Exposing a standards-based AHCI/ATAPI device is necessary but does
-not prove that a user's firmware contains the drivers needed to discover and
-boot it. Firmware boot must be verified with the actual `code.fd`/`vars.fd`.
+pflash. No EDK2 source or firmware binary is checked in, so the exact firmware
+used by an app installation cannot be inspected. As a reference, upstream EDK2
+`edk2-stable202611` ArmVirtQemu includes PCI/NVMe, `PartitionDxe` with El Torito,
+and FAT/UDF filesystem support, but its source module lists do not include
+SATA-controller or ATA/ATAPI pass-through drivers. The required AHCI/ATAPI and
+SCSI disk modules are listed in `EDK2_ISO_BOOT.md` with a pinned source patch.
+The ATA/ATAPI driver architecture support remains unverified for AARCH64.
+Exposing the standards-based device is necessary but does not prove that a
+user's firmware contains usable drivers. Firmware boot must be verified with
+the actual `code.fd`/`vars.fd`.
 
 ## Compatibility and lifecycle constraints
 

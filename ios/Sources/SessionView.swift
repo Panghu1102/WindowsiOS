@@ -8,6 +8,12 @@ struct SessionView: View {
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
     @State private var isImportingWindowsImage = false
 
+    private var importableMediaTypes: [UTType] {
+        ["img", "raw", "hvsparse", "iso"].compactMap {
+            UTType(filenameExtension: $0, conformingTo: .data)
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
@@ -52,7 +58,7 @@ struct SessionView: View {
             }
             .fileImporter(
                 isPresented: $isImportingWindowsImage,
-                allowedContentTypes: [.item],
+                allowedContentTypes: importableMediaTypes.isEmpty ? [.item] : importableMediaTypes,
                 allowsMultipleSelection: false
             ) { result in
                 switch result {
@@ -602,9 +608,9 @@ struct SessionView: View {
                 Button {
                     isImportingWindowsImage = true
                 } label: {
-                    Label("Choose disk image", systemImage: "externaldrive")
+                    Label("Choose media", systemImage: "externaldrive")
                 }
-                .disabled(vm.isVMRunning || vm.isUnpacking)
+                .disabled(vm.isVMRunning || vm.isUnpacking || vm.isImportingMedia)
                 .buttonStyle(.bordered)
 
                 Menu("RAM: \(vm.guestMemoryMB) MB") {
@@ -614,15 +620,56 @@ struct SessionView: View {
                         Button("\(memory) MB") { vm.setGuestMemoryMB(memory) }
                     }
                 }
-                .disabled(vm.isVMRunning || vm.isUnpacking || vm.maximumGuestMemoryMB < 2048)
+                .disabled(vm.isVMRunning || vm.isUnpacking || vm.isImportingMedia || vm.maximumGuestMemoryMB < 2048)
             }
             .font(.system(size: 11, weight: .medium))
 
-            Text("Image: \(vm.windowsDiskImageName)")
-                .font(.system(size: 10, weight: .regular, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.58))
-                .lineLimit(1)
-                .truncationMode(.middle)
+            Picker("Boot mode", selection: Binding(
+                get: { vm.bootMode },
+                set: { vm.setBootMode($0) }
+            )) {
+                ForEach(WindowsBootMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(vm.isVMRunning || vm.isUnpacking || vm.isImportingMedia)
+            .font(.system(size: 10, weight: .medium))
+
+            if vm.bootMode == .installer {
+                Text(vm.windowsISOImageName.isEmpty ? "Installer ISO: none selected" : "CD-ROM ISO: \(vm.windowsISOImageName)")
+                    .accessibilityLabel(vm.windowsISOImageName.isEmpty ? "No installer ISO selected" : "ISO mounted as read-only installation media")
+            } else {
+                Text("NVMe disk: \(vm.windowsDiskImageName)")
+            }
+            .font(.system(size: 10, weight: .regular, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.58))
+            .lineLimit(1)
+            .truncationMode(.middle)
+
+            if !vm.mediaImportStatus.isEmpty && !vm.isImportingMedia {
+                Text(vm.mediaImportStatus)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                vm.createBlankInstallerDisk()
+            } label: {
+                Label("Create blank 64 GiB NVMe install target", systemImage: "externaldrive.badge.plus")
+            }
+            .font(.system(size: 10, weight: .medium))
+            .buttonStyle(.bordered)
+            .disabled(vm.isVMRunning || vm.isUnpacking || vm.isImportingMedia)
+
+            if vm.isImportingMedia {
+                ProgressView()
+                    .tint(.white)
+                Text(vm.mediaImportStatus)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.72))
+            }
 
             if let error = vm.imageImportError {
                 Text(error)
@@ -676,7 +723,9 @@ struct SessionView: View {
                     Button {
                         vm.startOrRetry()
                     } label: {
-                        Text(vm.isJITLive ? "BOOT WINDOWS 11" : "RETRY BOOT")
+                        Text(vm.bootMode == .installer
+                             ? (vm.isJITLive ? "BOOT INSTALLER" : "RETRY INSTALLER")
+                             : (vm.isJITLive ? "BOOT WINDOWS 11" : "RETRY BOOT"))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .tracking(1.1)
                             .foregroundStyle(Color(red: 0.04, green: 0.05, blue: 0.09))
@@ -685,6 +734,7 @@ struct SessionView: View {
                             .background(Color(red: 0.92, green: 0.95, blue: 1.0), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(vm.isImportingMedia)
                 }
             }
         }

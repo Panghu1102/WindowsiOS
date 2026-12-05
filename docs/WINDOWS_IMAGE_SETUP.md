@@ -1,6 +1,12 @@
 # Preparing a Windows ARM64 image
 
-The VM's block backend (`host/disk.c`) accepts a **raw disk file**. `.hvsparse` is the project's sparse file-transfer container; it is expanded to raw before the NVMe controller opens it. VHD, VHDX, QCOW2, ISO, ESD, WIM, and install media are not direct VM disk formats.
+The VM's NVMe backend (`host/disk.c`) accepts a **raw disk file**. `.hvsparse` is the project's sparse file-transfer container; it is expanded to raw before the NVMe controller opens it. VHD, VHDX, QCOW2, ESD, and WIM are not direct VM disk formats.
+
+Installer mode accepts an ISO-9660 `.iso` separately and attaches it as a
+read-only 2048-byte ATAPI optical medium behind the emulated PCIe AHCI
+controller. It is not attached as NVMe and is not converted or extracted. The
+streaming backend validates the ISO-9660 primary volume descriptor and uses
+positional reads.
 
 ## Licensing and candidate editions
 
@@ -14,7 +20,7 @@ The legacy `scripts/optimize_windows_lite.py` changes Windows offline registry s
 
 ## Required disk layout and boot assumptions
 
-Prepare the guest as a GPT raw disk with:
+For installed-Windows mode, prepare the guest as a GPT raw disk with:
 
 - A FAT32 EFI System Partition.
 - `EFI/Microsoft/Boot/bootmgfw.efi` built for ARM64 and an EFI BCD store.
@@ -22,6 +28,24 @@ Prepare the guest as a GPT raw disk with:
 - Windows installed for ARM64 UEFI, with storage and platform drivers available for the VM's ACPI/PCIe/NVMe board.
 
 The existing board provides EDK2-compatible pflash, ACPI, GICv3/ITS, PCIe, and NVMe. The image must be prepared for that firmware/platform; a valid PE/COFF ARM64 boot manager alone does not establish that Windows will boot. The VM does not bundle firmware or Windows drivers.
+
+## Import and install from ISO
+
+Import the ISO and choose **Windows Installer (ISO)**. The ISO remains stored in
+the machine directory and is mounted read-only. The guest keeps its separately
+configured writable NVMe disk; to avoid changing an existing installation,
+create a new blank 64 GiB NVMe target in the app before booting Setup. Windows
+Setup can partition that empty disk. After installation, shut down the guest
+and switch to **Installed Windows** mode. The ISO stays available for repair or
+reinstallation.
+
+The VM firmware is user-supplied. Its exact contents are not inspectable or
+controlled by this app. A compatible UEFI image must include PCIe enumeration,
+an AHCI/ATAPI driver, optical Block I/O, El Torito support, and a filesystem
+driver capable of opening the ARM64 EFI boot application on the disc. Use the
+firmware boot manager if it does not select the CD-ROM automatically. Merely
+attaching the virtual CD-ROM does not guarantee that the supplied firmware can
+boot it. See [the ISO architecture audit](ISO_BOOT_AUDIT.md).
 
 ## Inspect, convert, validate, and transfer
 
@@ -38,7 +62,10 @@ Convert a user-provided VHDX, QCOW2, or VHD container to raw with QEMU's `qemu-i
 tools/windows-image/convert-image.sh source.vhdx windows-arm64.raw
 ```
 
-Only the converted raw file is consumed by the VM. ISO/ESD installation media are not VM disks. Complete installation and driver injection using a licensed ARM64 installation workflow before conversion/inspection. Do not overwrite an existing output file with the conversion script.
+Only the converted raw file is consumed by NVMe. Complete installation and
+driver injection using a licensed ARM64 installation workflow before
+conversion/inspection. Do not overwrite an existing output file with the
+conversion script.
 
 To create the app's transfer container:
 
@@ -47,7 +74,11 @@ make build/hvsparse
 tools/windows-image/prepare-image.sh windows-arm64.raw windows-arm64.hvsparse
 ```
 
-Import `.img`, `.raw`, or `.hvsparse` from the Files picker. The app stores an imported image under `Documents/Machines/Win11`; `.hvsparse` is unpacked to raw on first boot. Supply compatible `code.fd` and `vars.fd` in that same directory using Files/iTunes File Sharing. The firmware and NVRAM are not bundled.
+Import `.img`, `.raw`, `.hvsparse`, or `.iso` from the Files picker. The app
+stores media under `Documents/Machines/Win11`; `.hvsparse` is unpacked to raw on
+first boot. ISO files are validated and copied without loading the complete
+image into memory. Supply compatible `code.fd` and `vars.fd` in that same
+directory using Files/iTunes File Sharing. Firmware and NVRAM are not bundled.
 
 ## LTSC validation status
 

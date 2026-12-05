@@ -2,16 +2,19 @@
 #import "winios_bridge.h"
 
 #include "hvsparse.h"
+#include "iso.h"
 #include "share.h"
 #include "winios_jit.h"
 #include "winvm.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
+#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
 
@@ -270,6 +273,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return name.length ? name : @"windows11.img";
 }
 
+- (NSString *)windowsISOImageName {
+    NSString *name = [[NSUserDefaults standardUserDefaults] stringForKey:@"winios.isoImageName"];
+    return name.length ? name : @"";
+}
+
+- (NSString *)bootMode {
+    NSString *mode = [[NSUserDefaults standardUserDefaults] stringForKey:@"winios.bootMode"];
+    return [mode isEqualToString:@"installer"] ? @"installer" : @"installed";
+}
+
 - (BOOL)usbKeyboardReady {
     if (!_vmRunning) return NO;
     int kr = 0;
@@ -326,11 +339,24 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     [[NSUserDefaults standardUserDefaults] setObject:name forKey:@"winios.diskImageName"];
 }
 
+- (void)setBootMode:(NSString *)mode {
+    if (_vmRunning || _unpacking) return;
+    if (![mode isEqualToString:@"installer"] && ![mode isEqualToString:@"installed"]) return;
+    [[NSUserDefaults standardUserDefaults] setObject:mode forKey:@"winios.bootMode"];
+    [self notifyChanged];
+}
+
 - (BOOL)importWindowsImageAtURL:(NSURL *)url error:(NSError **)error {
     NSString *extension = url.pathExtension.lowercaseString;
-    if (![@[@"img", @"raw", @"hvsparse"] containsObject:extension]) {
+    BOOL isISO = [extension isEqualToString:@"iso"];
+    if (!isISO && ![@[@"img", @"raw", @"hvsparse"] containsObject:extension]) {
         if (error) *error = [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:1
-            userInfo:@{NSLocalizedDescriptionKey: @"Choose a raw .img/.raw image or a WindowsiOS .hvsparse transfer file."}];
+            userInfo:@{NSLocalizedDescriptionKey: @"Choose a .img, .raw, .hvsparse, or .iso file."}];
+        return NO;
+    }
+    if (_vmRunning || _unpacking) {
+        if (error) *error = [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:3
+            userInfo:@{NSLocalizedDescriptionKey: @"Stop the virtual machine before importing media."}];
         return NO;
     }
 
@@ -347,13 +373,25 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             return NO;
         }
         NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:destination.path error:&copyError];
-        if (!attributes || [attributes fileSize] < (64ull << 20)) {
+        if (!attributes || (!isISO && [attributes fileSize] < (64ull << 20))) {
             [[NSFileManager defaultManager] removeItemAtURL:destination error:nil];
             if (error) *error = copyError ?: [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:2
                 userInfo:@{NSLocalizedDescriptionKey: @"The selected image is smaller than the minimum supported 64 MiB disk."}];
             return NO;
         }
-        [self setSelectedDiskImageName:name];
+        if (isISO) {
+            HvIso iso = {.fd = -1};
+            if (hv_iso_open(&iso, destination.fileSystemRepresentation) != 0) {
+                [[NSFileManager defaultManager] removeItemAtURL:destination error:nil];
+                if (error) *error = [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:4
+                    userInfo:@{NSLocalizedDescriptionKey: @"The selected file is not a readable ISO-9660 image with a valid primary volume descriptor."}];
+                return NO;
+            }
+            hv_iso_close(&iso);
+            [[NSUserDefaults standardUserDefaults] setObject:name forKey:@"winios.isoImageName"];
+        } else {
+            [self setSelectedDiskImageName:name];
+        }
         [self notifyChanged];
         return YES;
     } @finally {
@@ -361,11 +399,40 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     }
 }
 
+- (BOOL)createBlankNVMeDiskWithSizeMB:(uint64_t)sizeMB error:(NSError **)error {
+    if (_vmRunning || _unpacking || sizeMB < 1024 || sizeMB > (1024ull * 1024)) {
+        if (error) *error = [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:5
+            userInfo:@{NSLocalizedDescriptionKey: @"A blank disk must be between 1 GiB and 1 TiB and the VM must be stopped."}];
+        return NO;
+    }
+    NSString *dir = [self machineDirectory];
+    NSString *name = [NSString stringWithFormat:@"windows-installer-target-%@.img",
+                      [NSUUID UUID].UUIDString.lowercaseString];
+    NSString *path = [dir stringByAppendingPathComponent:name];
+    int fd = open(path.fileSystemRepresentation, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || ftruncate(fd, (off_t)(sizeMB << 20)) != 0) {
+        if (fd >= 0) close(fd);
+        unlink(path.fileSystemRepresentation);
+        if (error) *error = [NSError errorWithDomain:@"WindowsiOS.ImageImport" code:6
+            userInfo:@{NSLocalizedDescriptionKey: @"Could not create the blank NVMe installation target."}];
+        return NO;
+    }
+    close(fd);
+    [self setSelectedDiskImageName:name];
+    [[NSUserDefaults standardUserDefaults] setObject:@"installer" forKey:@"winios.bootMode"];
+    [self notifyChanged];
+    return YES;
+}
+
 - (BOOL)hasProvisionedMachine {
     NSString *dir = [self machineDirectory];
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"code.fd"]]) return NO;
     if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"vars.fd"]]) return NO;
+    if ([self.bootMode isEqualToString:@"installer"]) {
+        NSString *isoPath = [dir stringByAppendingPathComponent:self.windowsISOImageName];
+        return self.windowsISOImageName.length > 0 && [fm fileExistsAtPath:isoPath];
+    }
     return [self hasRawDiskImageAt:dir] || [self needsSparseUnpack];
 }
 
@@ -406,7 +473,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     }
 
     if (![self hasProvisionedMachine]) {
-        _vmStatus = @"Import a raw ARM64 Windows disk and place code.fd/vars.fd in Documents/Machines/Win11";
+        _vmStatus = [self.bootMode isEqualToString:@"installer"]
+            ? @"Import a valid Windows ARM64 ISO and place code.fd/vars.fd in Documents/Machines/Win11"
+            : @"Import a raw ARM64 Windows disk and place code.fd/vars.fd in Documents/Machines/Win11";
         dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
         [self notifyChanged];
         return;
@@ -495,6 +564,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSString *codePath = [dir stringByAppendingPathComponent:@"code.fd"];
     NSString *varsPath = [dir stringByAppendingPathComponent:@"vars.fd"];
     NSString *diskPath = [dir stringByAppendingPathComponent:self.windowsDiskImageName];
+    if (![self hasRawDiskImageAt:dir]) diskPath = nil;
+    NSString *isoPath = nil;
+    if ([self.bootMode isEqualToString:@"installer"])
+        isoPath = [dir stringByAppendingPathComponent:self.windowsISOImageName];
 
     _configuredRamMB = ramMB;
     _configuredCPUs = 4;
@@ -504,6 +577,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         .vars_fd = varsPath.fileSystemRepresentation,
         .disk0 = diskPath.fileSystemRepresentation,
         .disk1 = NULL,
+        .cdrom0 = isoPath.fileSystemRepresentation,
         .share_dir = sharedDir.fileSystemRepresentation,
         .share_sock = shareSock.fileSystemRepresentation,
         .ncpus = _configuredCPUs,
@@ -537,7 +611,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _lastMachTicks = mach_absolute_time();
     _lastWfiTicks = 0;
     _lastWfiIdlePct = 0.0;
-    _vmStatus = [NSString stringWithFormat:@"Running Windows 11 ARM64 (%d vCPUs, %llu MB RAM)", _configuredCPUs, _configuredRamMB];
+    _vmStatus = [self.bootMode isEqualToString:@"installer"]
+        ? [NSString stringWithFormat:@"Installer mode: %@ mounted read-only as an AHCI/ATAPI CD-ROM; use UEFI boot selection if needed.",
+           self.windowsISOImageName]
+        : [NSString stringWithFormat:@"Running Windows 11 ARM64 (%d vCPUs, %llu MB RAM)", _configuredCPUs, _configuredRamMB];
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
 
     hv_winvm_start(1, vm_exit_trampoline);
