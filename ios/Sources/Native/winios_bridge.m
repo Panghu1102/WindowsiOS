@@ -97,7 +97,11 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationWillTerminateNotification object:nil];
         [nc addObserver:self selector:@selector(onMemoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
         [nc addObserver:self selector:@selector(onAudioInterruption:) name:AVAudioSessionInterruptionNotification object:nil];
-        _configuredRamMB = 2048;
+        NSNumber *savedRamMB = [ud objectForKey:@"winios.guestRamMB"];
+        uint64_t maximumRamMB = winios_maximum_guest_ram_mb();
+        uint64_t configuredRamMB = savedRamMB.unsignedLongLongValue;
+        _configuredRamMB = savedRamMB && configuredRamMB >= 2048 && maximumRamMB >= 2048
+            ? MIN(configuredRamMB, maximumRamMB) : 2048;
         winios_jit_set_guest_ram_limit_mb(_configuredRamMB);
     }
     return self;
@@ -260,7 +264,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t maximum = self.maximumGuestMemoryMB;
     if (maximum < 2048) return;
     if (memoryMB > maximum) memoryMB = maximum;
-    _configuredRamMB = memoryMB & ~511ull;
+    _configuredRamMB = memoryMB;
+    [[NSUserDefaults standardUserDefaults] setObject:@(_configuredRamMB) forKey:@"winios.guestRamMB"];
     winios_jit_set_guest_ram_limit_mb(_configuredRamMB);
     [self notifyChanged];
 }

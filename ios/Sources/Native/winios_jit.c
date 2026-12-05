@@ -119,16 +119,17 @@ void winios_jit_set_guest_ram_limit_mb(uint64_t memory_mb) {
     uint64_t maximum = winios_maximum_guest_ram_mb();
     if (memory_mb < 2048 || maximum < 2048) return;
     if (memory_mb > maximum) memory_mb = maximum;
-    g_guest_ram_limit_mb = memory_mb & ~511ull;
+    g_guest_ram_limit_mb = memory_mb;
 }
 
 static void prealloc_ledger_exempt_ram(void) {
     if (g_guest_ram) return;
     uint64_t maximum_mb = winios_maximum_guest_ram_mb();
     uint64_t available_mb = winios_available_memory_bytes() >> 20;
-    static const uint64_t candidates_mb[] = {3072, 2560, 2048};
-    for (size_t i = 0; i < sizeof(candidates_mb) / sizeof(candidates_mb[0]); i++) {
-        uint64_t mb = candidates_mb[i];
+    static const uint64_t fallback_mb[] = {3072, 2560, 2048};
+    for (size_t i = 0; i <= sizeof(fallback_mb) / sizeof(fallback_mb[0]); i++) {
+        uint64_t mb = i == 0 ? g_guest_ram_limit_mb : fallback_mb[i - 1];
+        if (i > 0 && mb == g_guest_ram_limit_mb) continue;
         if (mb > maximum_mb || mb > g_guest_ram_limit_mb || available_mb < mb + 512) continue;
         uint8_t *p = hv_alloc_no_footprint(mb << 20);
         if (p) {

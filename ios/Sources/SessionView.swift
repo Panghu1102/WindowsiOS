@@ -7,6 +7,17 @@ struct SessionView: View {
     @ObservedObject var vm: VMViewModel
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
     @State private var isImportingWindowsImage = false
+    @State private var isSettingGuestMemory = false
+    @State private var guestMemoryInput = ""
+
+    private var requestedGuestMemoryMB: UInt64? {
+        guard let memoryMB = UInt64(guestMemoryInput),
+              memoryMB >= 2048,
+              memoryMB <= vm.maximumGuestMemoryMB else {
+            return nil
+        }
+        return memoryMB
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -607,14 +618,38 @@ struct SessionView: View {
                 .disabled(vm.isVMRunning || vm.isUnpacking)
                 .buttonStyle(.bordered)
 
-                Menu("RAM: \(vm.guestMemoryMB) MB") {
-                    ForEach([2048, 2560, 3072].map(UInt64.init).filter {
-                        $0 <= vm.maximumGuestMemoryMB
-                    }, id: \.self) { memory in
-                        Button("\(memory) MB") { vm.setGuestMemoryMB(memory) }
-                    }
+                Button("RAM: \(vm.guestMemoryMB) MB") {
+                    guestMemoryInput = String(vm.guestMemoryMB)
+                    isSettingGuestMemory = true
                 }
                 .disabled(vm.isVMRunning || vm.isUnpacking || vm.maximumGuestMemoryMB < 2048)
+                .sheet(isPresented: $isSettingGuestMemory) {
+                    NavigationStack {
+                        Form {
+                            TextField("Memory (MB)", text: $guestMemoryInput)
+                                .keyboardType(.numberPad)
+                            Text("Enter a value from 2048 to \(vm.maximumGuestMemoryMB) MB.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .navigationTitle("Guest RAM")
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Cancel") { isSettingGuestMemory = false }
+                            }
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Apply") {
+                                    if let memoryMB = requestedGuestMemoryMB {
+                                        vm.setGuestMemoryMB(memoryMB)
+                                    }
+                                    isSettingGuestMemory = false
+                                }
+                                .disabled(requestedGuestMemoryMB == nil)
+                            }
+                        }
+                    }
+                    .presentationDetents([.medium])
+                }
             }
             .font(.system(size: 11, weight: .medium))
 
