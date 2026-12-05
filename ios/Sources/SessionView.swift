@@ -636,11 +636,13 @@ struct SessionView: View {
             .disabled(vm.isVMRunning || vm.isUnpacking || vm.isImportingMedia)
             .font(.system(size: 10, weight: .medium))
 
-            if vm.bootMode == .installer {
-                Text(vm.windowsISOImageName.isEmpty ? "Installer ISO: none selected" : "CD-ROM ISO: \(vm.windowsISOImageName)")
-                    .accessibilityLabel(vm.windowsISOImageName.isEmpty ? "No installer ISO selected" : "ISO mounted as read-only installation media")
-            } else {
-                Text("NVMe disk: \(vm.windowsDiskImageName)")
+            Group {
+                if vm.bootMode == .installer {
+                    Text(vm.windowsISOImageName.isEmpty ? "Installer ISO: none selected" : "CD-ROM ISO: \(vm.windowsISOImageName)")
+                        .accessibilityLabel(vm.windowsISOImageName.isEmpty ? "No installer ISO selected" : "ISO mounted as read-only installation media")
+                } else {
+                    Text("NVMe disk: \(vm.windowsDiskImageName)")
+                }
             }
             .font(.system(size: 10, weight: .regular, design: .monospaced))
             .foregroundStyle(.white.opacity(0.58))
